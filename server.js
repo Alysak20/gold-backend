@@ -1,82 +1,62 @@
-require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
-// No MetaApi anymore - using free APIs
 const app = express();
 app.use(cors());
-app.use(express.json());
 
-const PORT = process.env.PORT || 3000;
-const TWELVE_API_KEY = process.env.TWELVE_API_KEY || 'demo'; // Put your free key in Render
+let latest = { XAUUSD: null, XAGUSD: null, lastUpdate: null, source: 'none' };
 
-let latestPrices = {};
-let connectionStatus = 'starting';
-let lastUpdate = null;
-
-// GoldPrice.org is FREE - no key needed - fallback
-async function fetchFromGoldPrice() {
+// Try 2 free APIs, one by one
+async function fetchPrice() {
+  // 1. Try gold-api.com first - most reliable
   try {
-    const res = await fetch('https://data-asg.goldprice.org/dbXRates/USD');
-    const data = await res.json();
-    // Gold = XAU, Silver = XAG
-    if (data.items) {
-      for (const item of data.items) {
-        if (item.curr === 'XAU') {
-          latestPrices['XAUUSD'] = { bid: item.bid, ask: item.ask, time: new Date() };
-        }
-        if (item.curr === 'XAG') {
-          latestPrices['XAGUSD'] = { bid: item.bid, ask: item.ask, time: new Date() };
-        }
-      }
-      lastUpdate = new Date();
-      connectionStatus = 'connected';
-      console.log('✅ GoldPrice.org XAUUSD:', latestPrices['XAUUSD']?.bid);
+    const r1 = await fetch('https://api.gold-api.com/price/XAU', {
+      headers: { 'User-Agent': 'Mozilla/5.0' }
+    });
+    const d1 = await r1.json();
+    if (d1 && d1.price) {
+      latest.XAUUSD = d1.price;
+      latest.source = 'gold-api.com';
+      latest.lastUpdate = new Date().toISOString();
+      console.log('Gold:', d1.price, 'from gold-api');
     }
-  } catch (e) {
-    console.log('GoldPrice error:', e.message);
-  }
-}
+  } catch (e) { console.log('gold-api failed', e.message); }
 
-// Twelve Data - for BTCUSD, EURUSD + backup for Gold
-async function fetchFromTwelve() {
-  if (!TWELVE_API_KEY || TWELVE_API_KEY === 'demo') return;
+  // 2. Try silver too
   try {
-    const symbols = 'XAU/USD,BTC/USD,EUR/USD';
-    const res = await fetch(`https://api.twelvedata.com/price?symbol=${symbols}&apikey=${TWELVE_API_KEY}`);
-    const data = await res.json();
-    // Twelve returns object per symbol
-    if (data['XAU/USD']) latestPrices['XAUUSD'] = { bid: parseFloat(data['XAU/USD'].price), ask: parseFloat(data['XAU/USD'].price), time: new Date() };
-    if (data['BTC/USD']) latestPrices['BTCUSD'] = { bid: parseFloat(data['BTC/USD'].price), ask: parseFloat(data['BTC/USD'].price), time: new Date() };
-    if (data['EUR/USD']) latestPrices['EURUSD'] = { bid: parseFloat(data['EUR/USD'].price), ask: parseFloat(data['EUR/USD'].price), time: new Date() };
-    lastUpdate = new Date();
-    connectionStatus = 'connected';
-    console.log('✅ Twelve Data update:', latestPrices['XAUUSD']?.bid);
-  } catch (e) {
-    console.log('Twelve error:', e.message);
+    const r2 = await fetch('https://api.gold-api.com/price/XAG', {
+      headers: { 'User-Agent': 'Mozilla/5.0' }
+    });
+    const d2 = await r2.json();
+    if (d2 && d2.price) latest.XAGUSD = d2.price;
+  } catch (e) {}
+
+  // 3. If gold-api failed, try GoldPrice.org as backup
+  if (!latest.XAUUSD) {
+    try {
+      const r3 = await fetch('https://data-asg.goldprice.org/dbXRates/USD', {
+        headers: { 'User-Agent': 'Mozilla/5.0' }
+      });
+      const text = await r3.text();
+      const d3 = JSON.parse(text);
+      if (d3?.items?.[0]) {
+        latest.XAUUSD = d3.items[0].currA;
+        latest.XAGUSD = d3.items[0].currB;
+        latest.source = 'goldprice.org';
+        latest.lastUpdate = new Date().toISOString();
+      }
+    } catch (e) { console.log('GoldPrice error:', e.message); }
   }
 }
 
-// Fetch every 2 seconds - same as before
-async function updatePrices() {
-  await fetchFromGoldPrice();
-  await fetchFromTwelve();
-}
-updatePrices();
-setInterval(updatePrices, 2000);
+fetchPrice();
+// IMPORTANT: every 30 SECONDS, not 2 seconds!
+setInterval(fetchPrice, 30000);
 
-// SAME ENDPOINTS AS BEFORE - Your App.js will still work, no change needed!
 app.get('/prices', (req, res) => {
-  res.json(latestPrices);
+  res.json(latest);
 });
 
-app.get('/health', (req, res) => {
-  res.json({ status: 'ok', connection: connectionStatus, lastUpdate: lastUpdate, symbols: Object.keys(latestPrices), prices: latestPrices });
-});
+app.get('/', (req, res) => res.send('OK - Gold Backend Running'));
 
-app.get('/', (req, res) => {
-  res.send('Gold Master Live Price Backend is Running! No MetaAPI Needed');
-});
-
-app.listen(PORT, () => {
-  console.log('Backend running on port ' + PORT);
-});
+const PORT = process.env.PORT || 10000;
+app.listen(PORT, () => console.log('Running on', PORT));
