@@ -22,6 +22,8 @@ let latest = {
   source: 'none',
 };
 
+let isFetching = false;
+
 async function fetchPrice() {
   // 1. Fetch XAUUSD (Gold) from gold-api.com
   try {
@@ -97,8 +99,18 @@ async function fetchPrice() {
   }
 }
 
-fetchPrice();
-setInterval(fetchPrice, 30000);
+async function safeFetchPrice() {
+  if (isFetching) return;
+  isFetching = true;
+  try {
+    await fetchPrice();
+  } finally {
+    isFetching = false;
+  }
+}
+
+safeFetchPrice();
+setInterval(safeFetchPrice, 10000);
 
 app.get('/prices', (req, res) => {
   res.json(latest);
