@@ -2,8 +2,10 @@ const express = require('express');
 const cors = require('cors');
 const app = express();
 app.use(cors());
+app.use(express.json());
 
-// Helper to format a single price into { bid, ask } so App.js works without changes
+const MT5_SECRET = process.env.MT5_SECRET || 'GoldMaster2026Secret';
+
 const formatPair = (price, spread = 0) => {
   const num = Number(price);
   if (!num || isNaN(num)) return null;
@@ -22,80 +24,57 @@ let latest = {
   source: 'none',
 };
 
+let lastMt5Push = 0;
 let isFetching = false;
 
+// Receive real-time ticks pushed from your Windows MT5 Python script
+app.post('/update-prices', (req, res) => {
+  const secret = req.headers['x-mt5-secret'];
+  if (secret !== MT5_SECRET) {
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
+
+  const { XAUUSD, XAGUSD, BTCUSD, EURUSD } = req.body || {};
+  if (XAUUSD?.bid != null && XAUUSD?.ask != null) latest.XAUUSD = XAUUSD;
+  if (XAGUSD?.bid != null && XAGUSD?.ask != null) latest.XAGUSD = XAGUSD;
+  if (BTCUSD?.bid != null && BTCUSD?.ask != null) latest.BTCUSD = BTCUSD;
+  if (EURUSD?.bid != null && EURUSD?.ask != null) latest.EURUSD = EURUSD;
+
+  lastMt5Push = Date.now();
+  latest.source = 'mt5-live';
+  latest.lastUpdate = new Date().toISOString();
+
+  res.json({ ok: true });
+});
+
 async function fetchPrice() {
-  // 1. Fetch XAUUSD (Gold) from gold-api.com
-  try {
-    const r1 = await fetch('https://api.gold-api.com/price/XAU', {
-      headers: { 'User-Agent': 'Mozilla/5.0' },
-    });
-    const d1 = await r1.json();
-    if (d1 && d1.price) {
-      latest.XAUUSD = formatPair(d1.price, 0.20);
-      latest.source = 'gold-api.com';
-      latest.lastUpdate = new Date().toISOString();
-      console.log('Gold:', d1.price, 'from gold-api');
-    }
-  } catch (e) {
-    console.log('gold-api XAU failed:', e.message);
-  }
+  // Pause free API polling while MT5 pushed within the last 15 seconds
+  if (Date.now() - lastMt5Push < 15000) return;
 
-  // 2. Fetch XAGUSD (Silver) from gold-api.com
   try {
-    const r2 = await fetch('https://api.gold-api.com/price/XAG', {
-      headers: { 'User-Agent': 'Mozilla/5.0' },
-    });
-    const d2 = await r2.json();
-    if (d2 && d2.price) {
-      latest.XAGUSD = formatPair(d2.price, 0.02);
-    }
-  } catch (e) {
-    console.log('gold-api XAG failed:', e.message);
-  }
+    const [rXau, rXag, rBtc, rEur] = await Promise.all([
+      fetch('https://api.gold-api.com/price/XAU', { headers: { 'User-Agent': 'Mozilla/5.0' } }),
+      fetch('https://api.gold-api.com/price/XAG', { headers: { 'User-Agent': 'Mozilla/5.0' } }),
+      fetch('https://api.gold-api.com/price/BTC', { headers: { 'User-Agent': 'Mozilla/5.0' } }),
+      fetch('https://open.er-api.com/v6/latest/EUR', { headers: { 'User-Agent': 'Mozilla/5.0' } }),
+    ]);
 
-  // 3. Fetch BTCUSD (Bitcoin) from gold-api.com
-  try {
-    const r3 = await fetch('https://api.gold-api.com/price/BTC', {
-      headers: { 'User-Agent': 'Mozilla/5.0' },
-    });
-    const d3 = await r3.json();
-    if (d3 && d3.price) {
-      latest.BTCUSD = formatPair(d3.price, 10.0);
-    }
-  } catch (e) {
-    console.log('gold-api BTC failed:', e.message);
-  }
+    const [dXau, dXag, dBtc, dEur] = await Promise.all([
+      rXau.json(),
+      rXag.json(),
+      rBtc.json(),
+      rEur.json(),
+    ]);
 
-  // 4. Fetch EURUSD from free open exchange-rate feed
-  try {
-    const r4 = await fetch('https://open.er-api.com/v6/latest/EUR', {
-      headers: { 'User-Agent': 'Mozilla/5.0' },
-    });
-    const d4 = await r4.json();
-    if (d4 && d4.rates && d4.rates.USD) {
-      latest.EURUSD = formatPair(d4.rates.USD, 0.0002);
-    }
-  } catch (e) {
-    console.log('EURUSD fetch failed:', e.message);
-  }
+    if (dXau?.price) latest.XAUUSD = formatPair(dXau.price, 0.20);
+    if (dXag?.price) latest.XAGUSD = formatPair(dXag.price, 0.02);
+    if (dBtc?.price) latest.BTCUSD = formatPair(dBtc.price, 10.0);
+    if (dEur?.rates?.USD) latest.EURUSD = formatPair(dEur.rates.USD, 0.0002);
 
-  // 5. Fallback to GoldPrice.org if gold-api failed for XAUUSD
-  if (!latest.XAUUSD) {
-    try {
-      const r5 = await fetch('https://data-asg.goldprice.org/dbXRates/USD', {
-        headers: { 'User-Agent': 'Mozilla/5.0' },
-      });
-      const d5 = await r5.json();
-      if (d5?.items?.[0]) {
-        latest.XAUUSD = formatPair(d5.items[0].xauPrice, 0.20);
-        latest.XAGUSD = formatPair(d5.items[0].xagPrice, 0.02);
-        latest.source = 'goldprice.org';
-        latest.lastUpdate = new Date().toISOString();
-      }
-    } catch (e) {
-      console.log('GoldPrice backup error:', e.message);
-    }
+    latest.source = 'gold-api + er-api';
+    latest.lastUpdate = new Date().toISOString();
+  } catch (e) {
+    console.log('Fetch error:', e.message);
   }
 }
 
