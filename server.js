@@ -97,5 +97,44 @@ app.get('/prices', (req, res) => {
 
 app.get('/', (req, res) => res.send('OK - Gold Backend Running'));
 
+// ---- COPY TRADING ROUTES ----
+const copyConnections = new Map();
+
+app.post('/copy/connect', (req, res) => {
+  const { vipCode, mt5Login, mt5Password, brokerServer, copyLot, slippage } = req.body || {};
+  if (!mt5Login || !brokerServer) {
+    return res.status(400).json({ success: false, error: 'Missing MT5 login or server' });
+  }
+  if (!mt5Password) {
+    return res.status(400).json({ success: false, error: 'Missing MT5 password' });
+  }
+  if (!vipCode) {
+    return res.status(403).json({ success: false, error: 'Missing VIP code' });
+  }
+  const key = String(mt5Login);
+  copyConnections.set(key, {
+    mt5Login: key,
+    brokerServer,
+    copyLot: Number(copyLot) || 0.01,
+    slippage: Number(slippage) || 20,
+    vipCode,
+    connectedAt: new Date().toISOString(),
+    status: 'connected',
+  });
+  return res.json({ success: true, connected: true, status: 'connected', mt5Login: key, brokerServer });
+});
+
+app.post('/copy/disconnect', (req, res) => {
+  const { mt5Login } = req.body || {};
+  if (mt5Login) copyConnections.delete(String(mt5Login));
+  return res.json({ success: true, connected: false, status: 'disconnected' });
+});
+
+app.get('/copy/status', (req, res) => {
+  const { mt5Login } = req.query || {};
+  const conn = mt5Login ? copyConnections.get(String(mt5Login)) : null;
+  return res.json({ success: true, connected: !!conn, status: conn ? 'connected' : 'disconnected', connection: conn || null });
+});
+
 const PORT = process.env.PORT || 10000;
 app.listen(PORT, () => console.log('Running on', PORT));
