@@ -48,7 +48,6 @@ app.post('/update-prices', (req, res) => {
 });
 
 async function fetchPrice() {
-  // Pause free API polling while MT5 pushed within the last 15 seconds
   if (Date.now() - lastMt5Push < 15000) return;
 
   try {
@@ -99,6 +98,40 @@ app.get('/', (req, res) => res.send('OK - Gold Backend Running'));
 
 // ---- COPY TRADING ROUTES ----
 const copyConnections = new Map();
+const profitShareStore = new Map();
+const PROFIT_SHARE_RATE = 0.30;
+const MIN_FEE_TO_CHARGE = 1.00;
+
+const getOrCreateProfitShareEntry = (loginKey) => {
+  if (!profitShareStore.has(loginKey)) {
+    profitShareStore.set(loginKey, {
+      mt5Login: loginKey,
+      amountOwed: 0,
+      totalProfit: 0,
+      totalPaid: 0,
+      lastTxid: '',
+      status: 'unpaid',
+      wallet: 'TL8SumSwGsQzrmupJN358ou8aYZRdGUA6n',
+      network: 'TRC20',
+      percent: 30,
+      processedTickets: new Set(),
+      processedTxids: new Set(),
+    });
+  }
+  return profitShareStore.get(loginKey);
+};
+
+const serializeProfitShareEntry = (entry) => ({
+  mt5Login: entry.mt5Login,
+  amountOwed: Number(entry.amountOwed.toFixed(2)),
+  totalProfit: Number(entry.totalProfit.toFixed(2)),
+  totalPaid: Number(entry.totalPaid.toFixed(2)),
+  lastTxid: entry.lastTxid || '',
+  status: entry.status || 'unpaid',
+  wallet: entry.wallet,
+  network: entry.network,
+  percent: entry.percent,
+});
 
 app.post('/copy/connect', (req, res) => {
   const { vipCode, mt5Login, mt5Password, brokerServer, copyLot, slippage } = req.body || {};
@@ -134,6 +167,112 @@ app.get('/copy/status', (req, res) => {
   const { mt5Login } = req.query || {};
   const conn = mt5Login ? copyConnections.get(String(mt5Login)) : null;
   return res.json({ success: true, connected: !!conn, status: conn ? 'connected' : 'disconnected', connection: conn || null });
+});
+
+app.get('/copy/profit-share/:login', (req, res) => {
+  const loginKey = String(req.params.login || '').trim();
+  if (!loginKey) {
+    return res.status(400).json({ success: false, error: 'Missing login' });
+  }
+
+  const entry = getOrCreateProfitShareEntry(loginKey);
+  return res.json({ success: true, data: serializeProfitShareEntry(entry) });
+});
+
+app.post('/copy/profit-share/add', (req, res) => {
+  const secret = req.headers['x-mt5-secret'];
+  if (secret !== MT5_SECRET) {
+    return res.status(401).json({ success: false, error: 'Unauthorized' });
+  }
+
+  const { mt5Login, profit, ticket } = req.body || {};
+  const loginKey = String(mt5Login || '').trim();
+  const profitNum = Number(profit);
+
+  if (!loginKey || profit == null || Number.isNaN(profitNum)) {
+    return res.status(400).json({ success: false, error: 'Missing mt5Login or valid profit' });
+  }
+
+  const entry = getOrCreateProfitShareEntry(loginKey);
+
+  if (profitNum <= 0) {
+    return res.json({
+      success: true,
+      charged: false,
+      feeAdded: 0,
+      reason: 'No fee on loss or break-even',
+      data: serializeProfitShareEntry(entry),
+    });
+  }
+
+  const ticketKey = ticket != null && String(ticket).trim() !== '' ? String(ticket).trim() : null;
+  if (ticketKey && entry.processedTickets.has(ticketKey)) {
+    return res.json({
+      success: true,
+      charged: false,
+      feeAdded: 0,
+      duplicate: true,
+      reason: 'Ticket already charged',
+      data: serializeProfitShareEntry(entry),
+    });
+  }
+
+  if (ticketKey) {
+    entry.processedTickets.add(ticketKey);
+  }
+
+  entry.totalProfit = Number((entry.totalProfit + profitNum).toFixed(2));
+
+  const rawFee = Number((profitNum * PROFIT_SHARE_RATE).toFixed(2));
+  const feeAdded = rawFee >= MIN_FEE_TO_CHARGE ? rawFee : 0;
+
+  if (feeAdded > 0) {
+    entry.amountOwed = Number((entry.amountOwed + feeAdded).toFixed(2));
+    entry.status = 'unpaid';
+  }
+
+  return res.json({
+    success: true,
+    charged: feeAdded > 0,
+    feeAdded,
+    ticket: ticketKey,
+    data: serializeProfitShareEntry(entry),
+  });
+});
+
+app.post('/copy/profit-share/pay', (req, res) => {
+  const { mt5Login, txid, amountPaid } = req.body || {};
+  const loginKey = String(mt5Login || '').trim();
+  const cleanTxid = String(txid || '').trim();
+
+  if (!loginKey || !cleanTxid) {
+    return res.status(400).json({ success: false, error: 'Missing mt5Login or txid' });
+  }
+
+  const entry = profitShareStore.get(loginKey);
+  if (!entry) {
+    return res.status(404).json({ success: false, error: 'Profit share account not found' });
+  }
+
+  if (entry.processedTxids?.has(cleanTxid)) {
+    return res.json({ success: false, error: 'TXID already used' });
+  }
+
+  const paidNum = amountPaid != null && amountPaid !== '' ? Number(amountPaid) : entry.amountOwed;
+  if (Number.isNaN(paidNum) || paidNum <= 0) {
+    return res.status(400).json({ success: false, error: 'Invalid amountPaid' });
+  }
+
+  entry.processedTxids.add(cleanTxid);
+  entry.totalPaid = Number((entry.totalPaid + paidNum).toFixed(2));
+  entry.amountOwed = Math.max(0, Number((entry.amountOwed - paidNum).toFixed(2)));
+  entry.lastTxid = cleanTxid;
+  entry.status = entry.amountOwed === 0 ? 'paid' : 'partial';
+
+  return res.json({
+    success: true,
+    data: serializeProfitShareEntry(entry),
+  });
 });
 
 const PORT = process.env.PORT || 10000;
