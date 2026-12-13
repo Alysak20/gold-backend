@@ -1,5 +1,21 @@
 const express = require('express');
 const cors = require('cors');
+const MetaApi = require('metaapi.cloud-sdk').default;
+const { initializeApp, cert } = require('firebase-admin/app');
+const { getFirestore } = require('firebase-admin/firestore');
+
+let db = null;
+let metaApi = null;
+try {
+  const svc = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT_JSON || '{}');
+  if (svc.project_id) {
+    initializeApp({ credential: cert(svc) });
+    db = getFirestore();
+  }
+  if (process.env.METAAPI_TOKEN) {
+    metaApi = new MetaApi(process.env.METAAPI_TOKEN);
+  }
+} catch (e) { console.log('Init warn:', e.message); }
 const app = express();
 app.use(cors());
 app.use(express.json());
@@ -273,6 +289,60 @@ app.post('/copy/profit-share/pay', (req, res) => {
     success: true,
     data: serializeProfitShareEntry(entry),
   });
+});
+// ---- AUTOMATIC METAAPI ONBOARDING ----
+app.post('/copy/create-metaapi', async (req, res) => {
+  try {
+    const { vipCode, mt5Login, mt5Password, brokerServer, copyLot, slippage } = req.body || {};
+    if (!vipCode || !mt5Login || !mt5Password || !brokerServer) {
+      return res.status(400).json({ success: false, error: 'Missing vipCode, mt5Login, mt5Password or brokerServer' });
+    }
+    if (!db || !metaApi) {
+      return res.status(500).json({ success: false, error: 'Server not configured - missing METAAPI_TOKEN or FIREBASE_SERVICE_ACCOUNT_JSON' });
+    }
+    const loginStr = String(mt5Login).trim();
+    const docId = `${vipCode}_${loginStr}`;
+    const existing = await db.collection("copyAccounts").doc(docId).get();
+    if (existing.exists && existing.data().metaApiAccountId) {
+      return res.json({ success: true, alreadyConnected: true, metaApiAccountId: existing.data().metaApiAccountId, docId });
+    }
+    console.log(`[ONBOARD] Creating MetaAPI for ${loginStr} (${docId})`);
+    const account = await metaApi.metatraderAccountApi.createAccount({
+      name: `copy-${loginStr}`,
+      type: 'cloud',
+      login: loginStr,
+      password: mt5Password,
+      server: brokerServer,
+      platform: 'mt5',
+      magic: 1000,
+    });
+    await account.deploy();
+    await account.waitDeployed();
+    console.log(`[ONBOARD] Deployed ${account.id} for ${loginStr}`);
+    await db.collection("copyAccounts").doc(docId).set({
+      vipCode,
+      mt5Login: Number(loginStr) || loginStr,
+      brokerServer,
+      copyLot: Number(copyLot) || 0.01,
+      slippage: Number(slippage) || 20,
+      metaApiAccountId: account.id,
+      isActive: true,
+      status: 'CONNECTED',
+      hasPassword: true,
+      symbolCandidates: ["XAUUSD", "XAUUSDm", "GOLD"],
+      connectedAt: Date.now(),
+    }, { merge: true });
+    copyConnections.set(loginStr, {
+      mt5Login: loginStr, brokerServer,
+      copyLot: Number(copyLot) || 0.01,
+      slippage: Number(slippage) || 20,
+      vipCode, connectedAt: new Date().toISOString(), status: 'connected',
+    });
+    return res.json({ success: true, connected: true, metaApiAccountId: account.id, docId });
+  } catch (e) {
+    console.log('[ONBOARD ERROR]', e.message);
+    return res.status(500).json({ success: false, error: e.message });
+  }
 });
 
 const PORT = process.env.PORT || 10000;
